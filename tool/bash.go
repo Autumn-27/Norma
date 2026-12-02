@@ -28,6 +28,13 @@ var catastrophicBash = []*regexp.Regexp{
 // the background on timeout.
 var disallowedAutoBackground = []string{"sleep"}
 
+// bashWaitDelay bounds how long a synchronous Bash Run keeps waiting on the
+// command's stdout/stderr once the shell is gone. A descendant that left the
+// process group (setsid) can hold the pipe open indefinitely, and without a
+// bound Run would block on it forever; this leaves time to drain what a tree
+// still being torn down has to say. A var so tests can shorten it.
+var bashWaitDelay = 5 * time.Second
+
 // interpreterCommands are invocations that run a *script* rather than a standalone
 // program. A timed-out interpreter is killed, never moved to the background: a
 // script that hits the timeout is finished or wedged — it never "produces results
@@ -192,6 +199,15 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 
 	shell, flags := shellCmd()
 	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
+	// The shell leads its own process group and Cancel kills that whole group.
+	// exec's default Cancel signals the shell alone, so on timeout every process
+	// the command had forked was orphaned and kept running — and because they
+	// inherit the stdout/stderr pipe below, they kept Run blocked on its copy
+	// goroutines long after the shell itself was dead. WaitDelay bounds that
+	// wait for whatever escapes the group (a descendant that calls setsid).
+	setDetached(cmd)
+	cmd.Cancel = func() error { return cancelGroup(cmd) }
+	cmd.WaitDelay = bashWaitDelay
 	if tc != nil {
 		cmd.Dir = tc.WorkingDir
 		cmd.Env = withEnv(tc.Env)
@@ -206,6 +222,13 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	out := Capture(tc, buf.String())
 	if cctx.Err() == context.DeadlineExceeded {
 		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+	}
+	// ErrWaitDelay with a zero exit means the shell finished normally and only
+	// a descendant that had left the process group was still holding the pipe
+	// when WaitDelay closed it: the command succeeded, its output is just cut
+	// at that point. Report the success rather than a failure to run.
+	if err != nil && errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil
 	}
 	if err != nil {
 		var ee *exec.ExitError
