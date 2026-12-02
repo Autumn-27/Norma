@@ -24,3 +24,15 @@ func setDetached(cmd *exec.Cmd) {
 func treeKill(p *os.Process) {
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(p.Pid)).Run()
 }
+
+// cancelGroup is the exec.Cmd.Cancel for a command started with setDetached.
+// exec's default Cancel terminates the direct child alone; taskkill /T takes
+// the subtree with it. A taskkill failure is not reported as a cancel error —
+// the common one is "process not found" for a child that already exited.
+func cancelGroup(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return os.ErrProcessDone
+	}
+	treeKill(cmd.Process)
+	return nil
+}
