@@ -362,6 +362,11 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)
+	// Context cancellation must reach the whole group too, not just its leader
+	// as exec's default Cancel would. Cleanup tree-kills every running task
+	// before cancelling the root context, so this is the backstop for a task
+	// that slips past that sweep.
+	cmd.Cancel = func() error { return cancelGroup(cmd) }
 
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()

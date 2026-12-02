@@ -23,3 +23,20 @@ func treeKill(p *os.Process) {
 		_ = p.Kill()
 	}
 }
+
+// cancelGroup is the exec.Cmd.Cancel for a command started with setDetached.
+// exec's default Cancel signals the direct child alone, so on a context
+// timeout everything the child had forked would be orphaned; with the child
+// leading its own group the signal goes to the group and the whole tree dies
+// with it. os.ErrProcessDone tells exec the group was already gone instead of
+// injecting an error for a process that had exited on its own.
+func cancelGroup(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return os.ErrProcessDone
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err == syscall.ESRCH {
+		return os.ErrProcessDone
+	}
+	return err
+}
