@@ -31,6 +31,11 @@ type WebFetchConfig struct {
 	// InsecureTLS skips TLS certificate verification entirely (equivalent to
 	// curl -k). A blunt fallback when no CA cert is available; prefer CACert.
 	InsecureTLS bool
+	// Guard, when set, is consulted before the request is sent and again on every
+	// redirect hop. A non-empty reason refuses the fetch and is reported to the
+	// model as a tool error. The policy belongs to the host: this package does not
+	// decide which destinations are acceptable, it only applies what Guard says.
+	Guard func(ctx context.Context, rawURL string) string
 }
 
 // NewWebFetch builds the WebFetch tool: fetches a URL over HTTP(S) and returns
@@ -67,10 +72,11 @@ func NewWebFetch(cfg WebFetchConfig) CoreTool {
 
 const maxFetchBytes = 2 << 20 // 2 MiB
 
-// newFetchClient returns an HTTP client honoring the proxy / TLS config.
+// newFetchClient returns an HTTP client honoring the proxy / TLS config and the
+// destination guard.
 func newFetchClient(cfg WebFetchConfig) *http.Client {
 	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
-		return &http.Client{}
+		return &http.Client{CheckRedirect: guardRedirects(cfg.Guard)}
 	}
 	tr := &http.Transport{}
 	if cfg.Proxy != "" {
@@ -94,7 +100,31 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 			}
 		}
 	}
-	return &http.Client{Transport: tr}
+	return &http.Client{Transport: tr, CheckRedirect: guardRedirects(cfg.Guard)}
+}
+
+// maxFetchRedirects bounds how many redirects a fetch may follow. It matches
+// net/http's default so destinations the guard allows behave as before.
+const maxFetchRedirects = 10
+
+// guardRedirects re-runs cfg.Guard on each redirect hop: the pre-flight check
+// only sees the first destination, so an allowed URL could otherwise bounce to
+// one the policy blocks.
+func guardRedirects(guard func(ctx context.Context, rawURL string) string) func(*http.Request, []*http.Request) error {
+	if guard == nil {
+		return nil
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxFetchRedirects {
+			return fmt.Errorf("too many redirects (limit %d)", maxFetchRedirects)
+		}
+		if req != nil && req.URL != nil {
+			if reason := guard(req.Context(), req.URL.String()); reason != "" {
+				return fmt.Errorf("redirect target refused: %s", reason)
+			}
+		}
+		return nil
+	}
 }
 
 // proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
@@ -163,7 +193,9 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass).
 	var direct *http.Client
 	if cfg.Proxy != "" {
-		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS})
+		// Same guard: the fallback bypasses the proxy on purpose, so it must not
+		// also bypass the host's destination policy.
+		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, Guard: cfg.Guard})
 	}
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
 		var in struct {
@@ -175,6 +207,11 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		}
 		if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
 			return Errorf("Error: url must start with http:// or https://"), nil
+		}
+		if cfg.Guard != nil {
+			if reason := cfg.Guard(ctx, in.URL); reason != "" {
+				return Errorf("Error: " + reason), nil
+			}
 		}
 		if ext := staticAssetExt(in.URL); ext != "" {
 			return Errorf("Error: WebFetch does not fetch static assets (" + ext + " file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead."), nil
