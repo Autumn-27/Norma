@@ -35,6 +35,20 @@ var disallowedAutoBackground = []string{"sleep"}
 // still being torn down has to say. A var so tests can shorten it.
 var bashWaitDelay = 5 * time.Second
 
+// interpreterCommands are invocations that run a *script* rather than a standalone
+// program. A timed-out interpreter is killed, never moved to the background: a
+// script that hits the timeout is finished or wedged — it never "produces results
+// later" the way a long scan or download does. Meanwhile a self-recursive script
+// is the most common fork-bomb shape: in production a `cd dir && python3 x.py`
+// moved to the background kept spawning until 479 interpreters exhausted the
+// container's cgroup and the parent service was OOM-killed 16 times.
+var interpreterCommands = map[string]bool{
+	"python": true, "python2": true, "python3": true,
+	"python3.9": true, "python3.10": true, "python3.11": true, "python3.12": true, "python3.13": true,
+	"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true,
+	"node": true, "perl": true, "ruby": true, "php": true, "lua": true, "Rscript": true,
+}
+
 // NewBash builds the Bash tool: run a shell command with a timeout, optionally in
 // the background.
 func NewBash() CoreTool {
@@ -245,6 +259,31 @@ func autoBackgroundAllowed(command string) bool {
 	}
 	for _, d := range disallowedAutoBackground {
 		if base == d {
+			return false
+		}
+	}
+	// Interpreter rule: look at the first token of every &&/||/;/|-separated
+	// segment, because `cd dir && python3 x.py` is the dominant shape and its
+	// first token is `cd`. Splitting ignores quoting, but only ever makes the
+	// decision more conservative (towards killing). The original `sleep` rule
+	// above stays first-token-only on purpose: a `sleep` inside a loop body
+	// (`while true; do echo tick; sleep 0.1; done`) is a legitimate long poll.
+	for _, seg := range strings.FieldsFunc(command, func(r rune) bool {
+		return r == '&' || r == '|' || r == ';' || r == '\n'
+	}) {
+		f := strings.Fields(seg)
+		// Skip leading VAR=value assignments so `FOO=1 python3 x.py` is caught.
+		for len(f) > 0 && strings.Contains(f[0], "=") && !strings.HasPrefix(f[0], "=") {
+			f = f[1:]
+		}
+		if len(f) == 0 {
+			continue
+		}
+		b := f[0]
+		if i := strings.LastIndexAny(b, "/\\"); i >= 0 {
+			b = b[i+1:]
+		}
+		if interpreterCommands[b] {
 			return false
 		}
 	}
