@@ -55,10 +55,11 @@ type ApplyResult struct {
 
 // rangeEntry is one requested range paired with how it resolved.
 type rangeEntry struct {
-	req      CompressRange
-	resolved ResolvedRange
-	err      *BoundaryNotFoundError
-	skipped  bool
+	req        CompressRange
+	resolved   ResolvedRange
+	err        *BoundaryNotFoundError
+	skipped    bool
+	start, end int // inclusive bounds after tool and reasoning pair adjustment
 }
 
 // jsLen counts characters the way the summary bounds are specified: by rune.
@@ -120,16 +121,21 @@ func ApplyCompression(in ApplyInput) ApplyResult {
 	})
 	acceptedMax := -1
 	for _, i := range order {
-		if entries[i].resolved.StartIndex <= acceptedMax {
-			entries[i].skipped = true
+		// Adjacent requests can overlap once a call pulls in its result.
+		// Keep the original refs and message IDs for warnings and the size gate.
+		e := &entries[i]
+		e.start, e.end = e.resolved.StartIndex, e.resolved.EndIndex
+		if e.resolved.Kind == BoundaryMessage {
+			e.start, e.end = ApplyPairBoundaryAdjustments(e.start, e.end, in.Messages)
+		}
+		if e.start <= acceptedMax {
+			e.skipped = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf(
 				"Skipped range (%s..%s) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.",
-				entries[i].req.StartRef, entries[i].req.EndRef))
+				e.req.StartRef, e.req.EndRef))
 			continue
 		}
-		if entries[i].resolved.EndIndex > acceptedMax {
-			acceptedMax = entries[i].resolved.EndIndex
-		}
+		acceptedMax = e.end
 	}
 
 	// ---- Stage C: the atomic size gate.
@@ -156,7 +162,7 @@ func ApplyCompression(in ApplyInput) ApplyResult {
 		if e.skipped {
 			continue
 		}
-		blk, content, warns, surviving, err := buildBlock(e.req, e.resolved, &working, in, count, preExisting)
+		blk, content, warns, surviving, err := buildBlock(e, &working, in, count, preExisting)
 		res.Warnings = append(res.Warnings, warns...)
 		for _, id := range surviving {
 			if !containsString(res.SurvivingBlockIDs, id) {
@@ -307,7 +313,7 @@ func findMessage(msgs []CoreMessage, id string) *CoreMessage {
 
 // buildBlock turns one resolved range into a block and its archive content,
 // without touching durable state.
-func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in ApplyInput,
+func buildBlock(entry *rangeEntry, state *CompressionState, in ApplyInput,
 	count TokenCountFn, preExisting map[string]bool) (CompressionBlock, []byte, []string, []string, error) {
 
 	var warnings []string
@@ -315,24 +321,20 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 	msgs := in.Messages
 	cfg := in.Config
 
-	// (1) Widen so no tool exchange or reasoning run is cut in half. Block
-	// ranges already sit on summary anchors, so only message ranges need it.
-	start, end := r.StartIndex, r.EndIndex
+	// (1) Use the same bounds that passed the overlap check.
+	req, r := entry.req, entry.resolved
+	start, end := entry.start, entry.end
 	messageIDs := r.MessageIDs
 	nested := r.NestedBlockIDs
-	if r.Kind == BoundaryMessage {
-		ns, ne := ApplyPairBoundaryAdjustments(start, end, msgs)
-		if ns != start || ne != end {
-			start, end = ns, ne
-			messageIDs = messageIDs[:0]
-			for i := start; i <= end && i < len(msgs); i++ {
-				if msgs[i].ID != "" && !isRenderedSummaryMessage(msgs[i]) {
-					messageIDs = append(messageIDs, msgs[i].ID)
-				}
+	if start != r.StartIndex || end != r.EndIndex {
+		messageIDs = messageIDs[:0]
+		for i := start; i <= end && i < len(msgs); i++ {
+			if msgs[i].ID != "" && !isRenderedSummaryMessage(msgs[i]) {
+				messageIDs = append(messageIDs, msgs[i].ID)
 			}
-			rc := newResolveContext(msgs, *state)
-			nested = nestedActiveBlocks(rc, start, end)
 		}
+		rc := newResolveContext(msgs, *state)
+		nested = nestedActiveBlocks(rc, start, end)
 	}
 	adjusted := ResolvedRange{StartIndex: start, EndIndex: end, Kind: r.Kind,
 		MessageIDs: messageIDs, NestedBlockIDs: nested}
