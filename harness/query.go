@@ -839,10 +839,28 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			acc.Add(ev)
 			continue
 		}
-		if !finalizeTool() {
-			return asst, exec, "", nil, true, false
-		}
+		// A tool block is complete only when (a) the next tool block starts, or
+		// (b) the message ends. Text/thinking deltas must NOT finalize the
+		// in-flight tool: OpenAI-compatible gateways are free to interleave
+		// content deltas with a tool call's argument stream — a thinking model
+		// emits a trailing "\n\n" content delta at message end, and stray
+		// newlines appear between parallel calls. Finalizing on such a delta
+		// dispatches the tool with a truncated (invalid) input, which the
+		// fallback in finalizeTool turns into "{}" — the tool then silently
+		// runs with no input while acc.Message() records the real arguments.
 		switch ev.Type {
+		case llm.SEToolUseStart:
+			// Starting the next block implies the previous one's arguments are
+			// complete — dispatch it before binding the new one.
+			if !finalizeTool() {
+				return asst, exec, "", nil, true, false
+			}
+			curID, curName, building = ev.ToolID, ev.ToolName, true
+		case llm.SEMessageDelta, llm.SEMessageStop:
+			// End of message: dispatch whatever is still building.
+			if !finalizeTool() {
+				return asst, exec, "", nil, true, false
+			}
 		case llm.SETextDelta:
 			if ev.Text != "" && !l.emit(Event{Kind: KindText, Text: ev.Text}) {
 				return asst, exec, "", nil, true, false
@@ -851,8 +869,6 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			if ev.Text != "" && !l.emit(Event{Kind: KindThinking, Text: ev.Text}) {
 				return asst, exec, "", nil, true, false
 			}
-		case llm.SEToolUseStart:
-			curID, curName, building = ev.ToolID, ev.ToolName, true
 		}
 		acc.Add(ev)
 	}
