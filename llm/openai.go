@@ -186,51 +186,53 @@ const reasoningElidedPlaceholder = "(reasoning elided by context compaction)"
 //
 // It is a defensive backstop, not the primary repair: the fixes that keep the
 // real content whole upstream should mean the placeholder path never runs. The
-// input slice is mutated in place and also returned.
+// original call and result order is preserved within each exchange.
 func sanitizeOpenAIMessages(msgs []oaMessage, thinking bool) []oaMessage {
-	// Which tool_call ids actually have a role:tool response.
-	responded := map[string]bool{}
-	for _, m := range msgs {
-		if m.Role == "tool" && m.ToolCallID != "" {
-			responded[m.ToolCallID] = true
-		}
-	}
-	// Pass 1: drop unanswered tool_calls from each assistant message.
-	for i := range msgs {
-		if msgs[i].Role != "assistant" || len(msgs[i].ToolCalls) == 0 {
-			continue
-		}
-		kept := make([]oaToolCall, 0, len(msgs[i].ToolCalls))
-		for _, tc := range msgs[i].ToolCalls {
-			if responded[tc.ID] {
-				kept = append(kept, tc)
-			}
-		}
-		msgs[i].ToolCalls = kept
-		if thinking && len(kept) > 0 && msgs[i].ReasoningContent == "" {
-			msgs[i].ReasoningContent = reasoningElidedPlaceholder
-		}
-		// An assistant message must carry content or tool_calls; a turn emptied by
-		// the drop above would serialize to a bare {"role":"assistant"} and 400.
-		if msgs[i].Content == "" && len(msgs[i].ToolCalls) == 0 {
-			msgs[i].Content = "…"
-		}
-	}
-	// Pass 2: drop role:tool messages whose call no longer survives.
-	surviving := map[string]bool{}
-	for _, m := range msgs {
-		if m.Role == "assistant" {
-			for _, tc := range m.ToolCalls {
-				surviving[tc.ID] = true
-			}
-		}
-	}
 	out := make([]oaMessage, 0, len(msgs))
-	for _, m := range msgs {
-		if m.Role == "tool" && m.ToolCallID != "" && !surviving[m.ToolCallID] {
+	for i := 0; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role == "tool" {
+			// Results belonging to a call are consumed with that assistant turn.
 			continue
 		}
+		at := len(out)
 		out = append(out, m)
+		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
+			continue
+		}
+
+		// Only the consecutive tool messages immediately after this assistant
+		// can answer its calls. IDs may be reused by a later exchange.
+		answered := make(map[string]bool, len(m.ToolCalls))
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				answered[tc.ID] = false
+			}
+		}
+		for i+1 < len(msgs) && msgs[i+1].Role == "tool" {
+			i++
+			result := msgs[i]
+			if seen, ok := answered[result.ToolCallID]; ok && !seen {
+				out = append(out, result)
+				answered[result.ToolCallID] = true
+			}
+		}
+
+		var kept []oaToolCall
+		for _, tc := range m.ToolCalls {
+			if answered[tc.ID] {
+				kept = append(kept, tc)
+				delete(answered, tc.ID)
+			}
+		}
+		out[at].ToolCalls = kept
+		if thinking && len(kept) > 0 && m.ReasoningContent == "" {
+			out[at].ReasoningContent = reasoningElidedPlaceholder
+		}
+		// An emptied assistant message still needs content on the wire.
+		if len(kept) == 0 && m.Content == "" {
+			out[at].Content = "…"
+		}
 	}
 	return out
 }

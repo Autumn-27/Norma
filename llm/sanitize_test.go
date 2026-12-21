@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -50,6 +51,34 @@ func TestSanitizeDropsOrphanToolResult(t *testing.T) {
 	got := sanitizeOpenAIMessages(msgs, false)
 	if countRole(got, "tool") != 0 {
 		t.Fatalf("orphan tool result survived: %+v", got)
+	}
+}
+
+// A result before its call or across a summary is not an answer. A later,
+// complete exchange may legitimately use the same ID.
+func TestSanitizeDoesNotMatchAcrossTurns(t *testing.T) {
+	call := oaMessage{Role: "assistant", Content: "checking", ToolCalls: []oaToolCall{oaCall("a")}}
+	summary := oaMessage{Role: "user", Content: "summary"}
+	stale := oaMessage{Role: "tool", ToolCallID: "a", Content: "old"}
+	fresh := oaMessage{Role: "tool", ToolCallID: "a", Content: "new"}
+	got := sanitizeOpenAIMessages([]oaMessage{stale, call, summary, stale, call, fresh}, false)
+	want := []oaMessage{{Role: "assistant", Content: "checking"}, summary, call, fresh}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSanitizePairsEachParallelCallOncePerTurn(t *testing.T) {
+	a, b := oaCall("a"), oaCall("b")
+	first := oaMessage{Role: "assistant", ToolCalls: []oaToolCall{a, b, a}}
+	next := oaMessage{Role: "assistant", ToolCalls: []oaToolCall{a}}
+	ra := oaMessage{Role: "tool", ToolCallID: "a", Content: "first"}
+	rb := oaMessage{Role: "tool", ToolCallID: "b", Content: "second"}
+	dup := oaMessage{Role: "tool", ToolCallID: "b", Content: "duplicate"}
+	got := sanitizeOpenAIMessages([]oaMessage{first, rb, dup, ra, next, ra}, false)
+	want := []oaMessage{{Role: "assistant", ToolCalls: []oaToolCall{a, b}}, rb, ra, next, ra}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
 
