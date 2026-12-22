@@ -85,6 +85,10 @@ func runCompress(sess *Session, input json.RawMessage, tc *tool.ToolContext) (to
 		panel += "\n  note: the arguments were malformed and were repaired before parsing; " +
 			"check the call shape if this recurs."
 	}
+	if parsed.Diagnostics.Aliased {
+		panel += "\n  note: the ranges arrived under `item`/`items`/`ranges` (or wrapped in an object) " +
+			"instead of the `content` array; send them as `content` next time."
+	}
 	// A panel is not an error even when it reports nothing created — the call was
 	// well-formed. But it reclaimed nothing, so the failure ladder must still
 	// count it, which applyCompression already did.

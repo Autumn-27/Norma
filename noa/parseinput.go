@@ -44,6 +44,9 @@ type CompressParseDiagnostics struct {
 	Salvaged bool
 	// TailRepaired marks output fixed by appending a missing closing brace.
 	TailRepaired bool
+	// Aliased marks a range list recovered from a key other than `content`
+	// (`item`, `items`, `ranges`) or from a wrapper object around it.
+	Aliased bool
 }
 
 // CompressParseResult is the parsed call.
@@ -109,12 +112,30 @@ func ParseCompressArgs(raw []byte) CompressParseResult {
 	res.SummaryMaxChars = intField(obj, "summaryMaxChars")
 
 	rawContent, present := obj["content"]
+	if !present || isEmptyContent(rawContent) {
+		// Gateways that translate to the OpenAI Responses format collide with
+		// the message `content` field: the array arrives as "" and the real
+		// payload sits under `item`. Production traffic showed 8,101 such calls
+		// in a week on one node, every one of them a lost compression.
+		if alt, ok := firstAlias(obj); ok {
+			rawContent, present = alt, true
+			d.Aliased = true
+		}
+	}
 	if !present {
 		d.Kind = ParseMissingContent
 		return res
 	}
 
-	entries, kind := decodeContent(rawContent, d)
+	entries, kind := decodeContent(rawContent, d, 0)
+	if kind != ParseOK {
+		if alt, ok := firstAlias(obj); ok {
+			if altEntries, altKind := decodeContent(alt, d, 0); altKind == ParseOK && len(altEntries) > 0 {
+				d.Aliased = true
+				entries, kind = altEntries, altKind
+			}
+		}
+	}
 	if kind != ParseOK {
 		d.Kind = kind
 		return res
@@ -133,9 +154,50 @@ func ParseCompressArgs(raw []byte) CompressParseResult {
 	return res
 }
 
+// contentAliases are the keys a range list shows up under when it is not
+// `content`. `item` is what Responses-format gateways emit when the tool
+// argument named `content` collides with the message content field.
+var contentAliases = []string{"item", "items", "ranges"}
+
+// maxContentDepth bounds wrapper unwrapping so a self-referential object
+// cannot spin.
+const maxContentDepth = 3
+
+func firstAlias(obj map[string]any) (any, bool) {
+	for _, k := range contentAliases {
+		if v, ok := obj[k]; ok && !isEmptyContent(v) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func isEmptyContent(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(t) == ""
+	}
+	return false
+}
+
+// isRangeEntry reports whether an object is itself a range rather than a
+// wrapper around one.
+func isRangeEntry(m map[string]any) bool {
+	for _, k := range []string{"startId", "startRef", "messageId"} {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // decodeContent unwraps the content field, which arrives as an array, or — from
-// providers without strict tool support — as a JSON-encoded string of one.
-func decodeContent(rawContent any, d *CompressParseDiagnostics) ([]map[string]any, CompressParseKind) {
+// providers without strict tool support — as a JSON-encoded string of one. A
+// single range object, or an object wrapping the list under a known alias, is
+// accepted too: those are the shapes the Responses translation layer produces.
+func decodeContent(rawContent any, d *CompressParseDiagnostics, depth int) ([]map[string]any, CompressParseKind) {
 	switch v := rawContent.(type) {
 	case []any:
 		return toEntryMaps(v), ParseOK
@@ -154,6 +216,25 @@ func decodeContent(rawContent any, d *CompressParseDiagnostics) ([]map[string]an
 		if entries, ok := salvageContentEntries(s); ok {
 			d.Salvaged = true
 			return entries, ParseOK
+		}
+		return nil, ParseContentNotList
+	case map[string]any:
+		if isRangeEntry(v) {
+			return []map[string]any{v}, ParseOK
+		}
+		if depth >= maxContentDepth {
+			return nil, ParseContentNotList
+		}
+		for _, k := range append([]string{"content"}, contentAliases...) {
+			nested, ok := v[k]
+			if !ok {
+				continue
+			}
+			entries, kind := decodeContent(nested, d, depth+1)
+			if kind == ParseOK && len(entries) > 0 {
+				d.Aliased = true
+				return entries, ParseOK
+			}
 		}
 		return nil, ParseContentNotList
 	default:
